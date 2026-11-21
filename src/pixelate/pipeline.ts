@@ -8,8 +8,13 @@
  *   reference game screenshot's, and the result is a little more saturated. Then a small palette with no dithering,
  *   and stray single pixels cleaned up.
  * - faded: a washed-out photo (less saturation and contrast) in a small palette.
+ *
+ * Both then go through quantize.ts: the palette, dithering, stray-pixel cleanup and outlines.
  */
-import { applyPaletteSync, buildPaletteSync, utils } from 'image-q';
+import { labToBytes, rgbToLab } from './color';
+import { blurTwice } from './blur-pool';
+import { extendInto, hiddenBy, maskFor } from './mask';
+import { quantize } from './quantize';
 import type { Settings } from './settings';
 
 type Px = Uint8ClampedArray;
@@ -57,203 +62,182 @@ function canvasFrom(px: Px, w: number, h: number): OffscreenCanvas {
 
 // ---- Colors, in CIE Lab ----
 
-const toLinear = (c: number) => ((c /= 255) <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
-const toSrgb = (c: number) => 255 * (c <= 0.0031308 ? 12.92 * c : 1.055 * c ** (1 / 2.4) - 0.055);
-const f = (t: number) => (t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116);
-const fInv = (t: number) => (t ** 3 > 0.008856 ? t ** 3 : (t - 16 / 116) / 7.787);
-const LINEAR = Float64Array.from({ length: 256 }, (_, i) => toLinear(i));
-
-type Lab = [number, number, number];
-
-function rgbToLab(r: number, g: number, b: number): Lab {
-  const [lr, lg, lb] = [LINEAR[r], LINEAR[g], LINEAR[b]];
-  const x = (lr * 0.4124 + lg * 0.3576 + lb * 0.1805) / 0.95047;
-  const y = lr * 0.2126 + lg * 0.7152 + lb * 0.0722;
-  const z = (lr * 0.0193 + lg * 0.1192 + lb * 0.9505) / 1.08883;
-  return [116 * f(y) - 16, 500 * (f(x) - f(y)), 200 * (f(y) - f(z))];
-}
-
-function labToRgb(L: number, a: number, b: number): Lab {
-  const fy = (L + 16) / 116;
-  const x = fInv(fy + a / 500) * 0.95047;
-  const y = fInv(fy);
-  const z = fInv(fy - b / 200) * 1.08883;
-  return [
-    toSrgb(x * 3.2406 - y * 1.5372 - z * 0.4986),
-    toSrgb(-x * 0.9689 + y * 1.8758 + z * 0.0415),
-    toSrgb(x * 0.0557 - y * 0.204 + z * 1.057),
-  ];
-}
-
-/** Runs `fn` on every pixel's Lab color (with its row, 0–1 down the image) and writes back what it returns */
-function mapLab(px: Px, w: number, h: number, fn: (lab: Lab, down: number) => Lab | null): Px {
-  const out = new Uint8ClampedArray(px);
-  for (let y = 0; y < h; y++)
-    for (let x = 0; x < w; x++) {
-      const i = (y * w + x) * 4;
-      const lab = fn(rgbToLab(px[i], px[i + 1], px[i + 2]), y / h);
-      if (lab) [out[i], out[i + 1], out[i + 2]] = labToRgb(...lab);
-    }
-  return out;
-}
-
 /**
  * The colors of the Verdant Hills game screenshot vpet's backgrounds are matched to: the mean and spread of L, a
  * and b, which the bright look moves photos toward
  */
 const REFERENCE = { mean: [52.7, -4.8, 6.3], spread: [24, 5.3, 16.6] };
 
-/** Moves the colors' mean and spread toward the reference's, by `amount` (Reinhard's color transfer) */
-function transferColors(px: Px, w: number, h: number, amount: number): Px {
-  if (amount <= 0) return px;
+const clamp01 = (v: number) => (v < 0 ? 0 : v > 1 ? 1 : v);
+
+/**
+ * Grey overcast sky turns blue (deeper toward the top), its brightest parts white clouds; the rest is left alone.
+ * Only the top `reach` of the picture (0–1) can be sky, so snow and white walls lower down stay as they are;
+ * `clouds` (0–1) is how much of the brightest sky stays white. Works on `lab` in place, at `i`.
+ */
+function blueSky(lab: Float32Array, i: number, down: number, reach: number, clouds: number) {
+  const L = lab[i];
+  const a = lab[i + 1];
+  const b = lab[i + 2];
+  // How sky-like: bright, grey, and high enough up (fading out over the last 15% of the reach)
+  const sky = clamp01((L - 62) / 10) * clamp01((18 - Math.sqrt(a * a + b * b)) / 8) * clamp01((reach - down) / 0.15);
+  if (sky <= 0) return;
+  const cloud = clamp01((L - (96 - 20 * clouds)) / 8);
+  const tL = (62 + 14 * down + (L - 75) * 0.3) * (1 - cloud) + Math.min(100, L + 4) * cloud;
+  const ta = -4 * (1 - cloud) - cloud;
+  const tb = (-32 + 18 * down) * (1 - cloud) - 4 * cloud;
+  lab[i] = L + (tL - L) * sky;
+  lab[i + 1] = a + (ta - a) * sky;
+  lab[i + 2] = b + (tb - b) * sky;
+}
+
+/**
+ * Every color step after the blur, in one trip through Lab: the sky (bright look, if on), moving the colors' mean
+ * and spread toward the reference's by `match` (Reinhard's color transfer), then saturation, contrast (around the
+ * middle grey), brightness, and `shadows` as a curve on lightness. The mean and spread leave out `painted` pixels
+ * (background given the subject's colors), so they're the photo's own, and the subject comes out the same color
+ * whatever the background becomes. A faded background (1 in `mask`) is washed out.
+ */
+function colorSteps(px: Px, w: number, h: number, s: Settings, bright: boolean, mask: Uint8Array | null, painted: Uint8Array | null): Px {
   const n = w * h;
+  const lab = new Float32Array(n * 3);
+  const sky = bright && s.sky;
+  const match = bright ? s.match : 0;
   const sum = [0, 0, 0];
   const sq = [0, 0, 0];
-  for (let i = 0; i < px.length; i += 4) {
-    const lab = rgbToLab(px[i], px[i + 1], px[i + 2]);
-    for (let k = 0; k < 3; k++) {
-      sum[k] += lab[k];
-      sq[k] += lab[k] * lab[k];
+  let counted = 0;
+  for (let y = 0; y < h; y++) {
+    const down = y / h;
+    for (let x = 0; x < w; x++) {
+      const p = y * w + x;
+      const i = p * 3;
+      const [L, a, b] = rgbToLab(px[p * 4], px[p * 4 + 1], px[p * 4 + 2]);
+      lab[i] = L;
+      lab[i + 1] = a;
+      lab[i + 2] = b;
+      if (sky) blueSky(lab, i, down, s.skyReach, s.clouds);
+      if (match > 0 && !painted?.[p]) {
+        counted++;
+        for (let k = 0; k < 3; k++) {
+          sum[k] += lab[i + k];
+          sq[k] += lab[i + k] * lab[i + k];
+        }
+      }
     }
   }
-  const mean = sum.map((s) => s / n);
-  const spread = sq.map((s, k) => Math.sqrt(Math.max(0, s / n - mean[k] ** 2)) || 1);
-  return mapLab(
-    px,
-    w,
-    h,
-    (lab) =>
-      lab.map(
-        (v, k) => v + ((v - mean[k]) * (REFERENCE.spread[k] / spread[k]) + REFERENCE.mean[k] - v) * amount,
-      ) as Lab,
-  );
-}
-
-const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
-
-/** Grey overcast sky turns blue (deeper toward the top), its brightest parts white clouds; the rest is left alone */
-const blueSky = (px: Px, w: number, h: number) =>
-  mapLab(px, w, h, ([L, a, b], down) => {
-    // How sky-like: bright and grey
-    const sky = clamp01((L - 62) / 10) * clamp01((18 - Math.hypot(a, b)) / 8);
-    if (sky <= 0) return null;
-    const cloud = clamp01((L - 86) / 8);
-    const blue = [62 + 14 * down + (L - 75) * 0.3, -4, -32 + 18 * down];
-    const white = [Math.min(100, L + 4), -1, -4];
-    const target = blue.map((v, k) => v * (1 - cloud) + white[k] * cloud);
-    return [L, a, b].map((v, k) => v + (target[k] - v) * sky) as Lab;
-  });
-
-/** Saturation, contrast (around the middle grey), brightness, and `shadows` as a curve on lightness */
-const grade = (px: Px, w: number, h: number, s: Pick<Settings, 'saturation' | 'contrast' | 'brightness'>, shadows = 1) =>
-  mapLab(px, w, h, ([L, a, b]) => {
-    const curved = 100 * (Math.max(0, L) / 100) ** shadows;
-    return [Math.max(0, Math.min(100, (curved - 50) * s.contrast + 50) * s.brightness), a * s.saturation, b * s.saturation];
-  });
-
-/** Blurs within areas of like color but not across edges between them (a bilateral filter) */
-function keepEdgesBlur(px: Px, w: number, h: number, radius = 4, spatial = 3, range = 22): Px {
-  const out = new Uint8ClampedArray(px);
-  const kernel: [number, number, number][] = [];
-  for (let dy = -radius; dy <= radius; dy++)
-    for (let dx = -radius; dx <= radius; dx++)
-      kernel.push([dx, dy, Math.exp(-(dx * dx + dy * dy) / (2 * spatial * spatial))]);
-  // The color-difference weight, looked up by squared distance (0 to 3 × 255²) instead of an exp per tap
-  const rangeDiv = 2 * range * range;
-  const RANGE = new Float32Array(3 * 255 * 255 + 1);
-  for (let d = 0; d < RANGE.length; d++) RANGE[d] = Math.exp(-d / rangeDiv);
-  for (let y = 0; y < h; y++)
-    for (let x = 0; x < w; x++) {
-      const i = (y * w + x) * 4;
-      let r = 0,
-        g = 0,
-        b = 0,
-        total = 0;
-      for (const [dx, dy, near] of kernel) {
-        const j = (Math.min(h - 1, Math.max(0, y + dy)) * w + Math.min(w - 1, Math.max(0, x + dx))) * 4;
-        const diff = (px[j] - px[i]) ** 2 + (px[j + 1] - px[i + 1]) ** 2 + (px[j + 2] - px[i + 2]) ** 2;
-        const weight = near * RANGE[diff];
-        r += px[j] * weight;
-        g += px[j + 1] * weight;
-        b += px[j + 2] * weight;
-        total += weight;
-      }
-      out[i] = r / total;
-      out[i + 1] = g / total;
-      out[i + 2] = b / total;
+  // The transfer as v → v·scale + shift for each of L, a, b
+  const scale = [1, 1, 1];
+  const shift = [0, 0, 0];
+  if (match > 0)
+    for (let k = 0; k < 3; k++) {
+      const mean = sum[k] / counted;
+      const spread = Math.sqrt(Math.max(0, sq[k] / counted - mean * mean)) || 1;
+      scale[k] = 1 + (REFERENCE.spread[k] / spread - 1) * match;
+      shift[k] = (REFERENCE.mean[k] - mean * (REFERENCE.spread[k] / spread)) * match;
     }
-  return out;
-}
-
-/** A pixel unlike all but one of its neighbors takes their most common color (clears single-pixel speckle) */
-function despeckle(px: Px, w: number, h: number): Px {
+  const shadows = bright ? s.shadows : 1;
+  const fade = mask && s.background.fill === 'fade';
   const out = new Uint8ClampedArray(px);
-  const key = (i: number) => (px[i] << 16) | (px[i + 1] << 8) | px[i + 2];
-  const counts = new Map<number, number>();
-  for (let y = 1; y < h - 1; y++)
-    for (let x = 1; x < w - 1; x++) {
-      const i = (y * w + x) * 4;
-      const self = key(i);
-      counts.clear();
-      let same = 0;
-      for (let dy = -1; dy <= 1; dy++)
-        for (let dx = -1; dx <= 1; dx++) {
-          if (!dx && !dy) continue;
-          const k = key(((y + dy) * w + x + dx) * 4);
-          if (k === self) same++;
-          counts.set(k, (counts.get(k) ?? 0) + 1);
-        }
-      if (same > 1) continue;
-      let common = self;
-      let most = 0;
-      for (const [k, c] of counts) if (c > most) [common, most] = [k, c];
-      [out[i], out[i + 1], out[i + 2]] = [common >> 16, (common >> 8) & 255, common & 255];
+  for (let p = 0; p < n; p++) {
+    const i = p * 3;
+    const L = lab[i] * scale[0] + shift[0];
+    let a = lab[i + 1] * scale[1] + shift[1];
+    let b = lab[i + 2] * scale[2] + shift[2];
+    const curved = shadows === 1 ? Math.max(0, L) : 100 * (Math.max(0, L) / 100) ** shadows;
+    let graded = Math.max(0, Math.min(100, (curved - 50) * s.contrast + 50) * s.brightness);
+    a *= s.saturation;
+    b *= s.saturation;
+    if (fade && mask[p] === 1) {
+      // Washed out: lighter, with less contrast and little color
+      graded = 55 + graded * 0.45;
+      a *= 0.3;
+      b *= 0.3;
     }
+    labToBytes(graded, a, b, out, p * 4);
+  }
   return out;
 }
 
 /** Narrates what's being done, for the progress line */
 export type Progress = (step: string) => void;
 
+/**
+ * What the last conversion made before the palette, so the next one can skip what hasn't changed: `base` is the
+ * photo's crop at the working size (for the bright look smoothed and blurred, the slow part), `colored` that with
+ * the color steps done, at the final size. Changing only the palette, dithering or outlines reuses both; changing
+ * only colors reuses `base`.
+ */
+/** Each stage's background mask goes with it (at that stage's size): see mask.ts */
+const memo: {
+  base?: { key: string; px: Px; mask: Uint8Array | null; painted: Uint8Array | null };
+  colored?: { key: string; px: Px; mask: Uint8Array | null };
+} = {};
+
+/** A new photo: nothing made from the last one can be reused */
+export function forgetPhoto() {
+  memo.base = memo.colored = undefined;
+}
+
 /** The whole conversion: the photo in, the pixel art's RGBA pixels (width × height) and its palette out */
-export function pixelate(photo: ImageBitmap, s: Settings, progress: Progress = () => {}) {
+export async function pixelate(photo: ImageBitmap, s: Settings, progress: Progress = () => {}) {
   const { width, height } = s;
-  let px: Px;
-  if (s.look === 'faded') {
+  const bright = s.look === 'bright';
+  // The bright look works at twice the size, then shrinks it
+  const w = bright ? width * 2 : width;
+  const h = bright ? height * 2 : height;
+
+  const bg = s.background;
+  // What the background changes before the palette: which pixels it covers, and whether it's faded or hidden
+  const maskKey = bg.mask && [bg.mask.id, bg.fill === 'fade'];
+  const baseKey = JSON.stringify([s.look, width, height, s.crop, bright && s.smoothing, maskKey]);
+  if (memo.base?.key !== baseKey) {
     progress('Shrinking');
-    px = pixelsOf(resize(photo, width, height, s.crop));
-    progress('Grading colors');
-    px = grade(px, width, height, s);
-  } else {
-    // The bright look works at twice the size, then shrinks it
-    const w = width * 2;
-    const h = height * 2;
-    progress('Shrinking');
-    const base = resize(photo, w, h, s.crop);
-    // Shrinking and growing back drops the leaf-level detail; the blur then smooths what's left into shapes
-    progress('Smoothing away detail');
-    const small = s.smoothing > 1 ? resize(base, Math.max(1, Math.round(w / s.smoothing)), Math.max(1, Math.round(h / s.smoothing))) : base;
-    px = pixelsOf(s.smoothing > 1 ? resize(small, w, h) : base);
-    px = keepEdgesBlur(keepEdgesBlur(px, w, h), w, h);
-    if (s.sky) {
-      progress('Painting the sky');
-      px = blueSky(px, w, h);
+    let px: Px;
+    let painted: Uint8Array | null = null;
+    const mask = bg.mask && maskFor(bg.mask, s.crop, photo.width, photo.height, w, h);
+    if (!bright) {
+      const hidden = bg.mask && hiddenBy(maskFor(bg.mask, s.crop, photo.width, photo.height, w * 2, h * 2), bg.fill);
+      if (hidden?.includes(1)) {
+        // Shrunk straight to size, the subject's edge pixels would blend in the old background's colors: at twice
+        // the size, the background takes the subject's colors first, then the shrink blends only those
+        const big = pixelsOf(resize(photo, w * 2, h * 2, s.crop));
+        extendInto(big, hidden, w * 2, h * 2, 4);
+        px = pixelsOf(resize(canvasFrom(big, w * 2, h * 2), w, h));
+      } else px = pixelsOf(resize(photo, w, h, s.crop));
+    } else {
+      let base = resize(photo, w, h, s.crop);
+      // Background that won't be shown takes the subject's colors first, as far as smoothing and the blur reach,
+      // so they don't pull its colors into the subject's edges
+      const hidden = mask && hiddenBy(mask, bg.fill);
+      if (hidden?.includes(1)) {
+        const filled = pixelsOf(base);
+        painted = extendInto(filled, hidden, w, h, Math.ceil(s.smoothing * 2) + 10);
+        base = canvasFrom(filled, w, h);
+      }
+      // Shrinking and growing back drops the leaf-level detail; the blur then smooths what's left into shapes
+      progress('Smoothing away detail');
+      const small = s.smoothing > 1 ? resize(base, Math.max(1, Math.round(w / s.smoothing)), Math.max(1, Math.round(h / s.smoothing))) : base;
+      px = pixelsOf(s.smoothing > 1 ? resize(small, w, h) : base);
+      px = await blurTwice(px, w, h);
     }
-    progress('Matching colors');
-    px = transferColors(px, w, h, s.match);
-    px = grade(px, w, h, s, s.shadows);
-    px = pixelsOf(resize(canvasFrom(px, w, h), width, height));
+    memo.base = { key: baseKey, px, mask, painted };
+    memo.colored = undefined;
   }
 
-  progress('Choosing the palette');
-  const container = utils.PointContainer.fromUint8Array(px, width, height);
-  const palette = buildPaletteSync([container], { colors: s.colors, paletteQuantization: 'wuquant' });
-  // nearest = no dithering
-  let out: Px = new Uint8ClampedArray(applyPaletteSync(container, palette, { imageQuantization: 'nearest' }).toUint8Array());
-  if (s.despeckle) out = despeckle(despeckle(out, width, height), width, height);
-  for (let i = 3; i < out.length; i += 4) out[i] = 255;
+  const colorKey = JSON.stringify([
+    baseKey,
+    s.saturation,
+    s.contrast,
+    s.brightness,
+    bright && [s.sky, s.skyReach, s.clouds, s.match, s.shadows],
+  ]);
+  if (memo.colored?.key !== colorKey) {
+    progress(bright && s.sky ? 'Painting the sky and colors' : 'Grading colors');
+    let px = colorSteps(memo.base.px, w, h, s, bright, memo.base.mask, memo.base.painted);
+    if (bright) px = pixelsOf(resize(canvasFrom(px, w, h), width, height));
+    const mask = bright ? bg.mask && maskFor(bg.mask, s.crop, photo.width, photo.height, width, height) : memo.base.mask;
+    memo.colored = { key: colorKey, px, mask };
+  }
 
-  const colors = new Set<number>();
-  for (let i = 0; i < out.length; i += 4) colors.add((out[i] << 16) | (out[i + 1] << 8) | out[i + 2]);
-  return { pixels: out, palette: [...colors] };
+  return quantize(memo.colored.px, width, height, s, progress, memo.colored.mask);
 }

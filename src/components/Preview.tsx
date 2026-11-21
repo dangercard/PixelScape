@@ -8,29 +8,36 @@ interface PreviewProps {
   comparing: boolean;
 }
 
+/** The frame's padding, on each side */
+const PAD = 12;
+
 /**
- * The pixel art, enlarged by a whole number where it fits (so every pixel is the same size) and crisp. While
- * comparing, the photo's crop is drawn in its place at the same size.
+ * The pixel art, as large as fits its frame. The frame's size comes from the space it's given, never from the art,
+ * so changing the art's size (or pixel size) doesn't move anything around it. The art is enlarged by a whole number
+ * where that fills most of the frame (so every pixel is the same size), else exactly to fit. While comparing, the
+ * photo's crop is drawn in its place at the same size.
  */
 const Preview: React.FC<PreviewProps> = ({ result, original, comparing }) => {
   const frame = useRef<HTMLDivElement>(null);
   const art = useRef<HTMLCanvasElement>(null);
   const photo = useRef<HTMLCanvasElement>(null);
-  const [room, setRoom] = useState(0);
+  const [room, setRoom] = useState({ w: 0, h: 0 });
 
   useLayoutEffect(() => {
     const el = frame.current!;
-    const observer = new ResizeObserver(() => setRoom(el.clientWidth));
+    const measure = () => setRoom({ w: Math.max(0, el.clientWidth - 2 * PAD), h: Math.max(0, el.clientHeight - 2 * PAD) });
+    const observer = new ResizeObserver(measure);
     observer.observe(el);
-    setRoom(el.clientWidth);
+    measure();
     return () => observer.disconnect();
   }, []);
 
-  // As wide as there's room for, and no taller than most of the window (for tall sizes like Phone)
-  const fit = Math.min(room / result.width, (window.innerHeight * 0.7) / result.height);
-  const scale = fit >= 1 ? Math.floor(fit) : fit;
-  const shownW = Math.round(result.width * scale);
-  const shownH = Math.round(result.height * scale);
+  const fit = Math.min(room.w / result.width, room.h / result.height);
+  const whole = Math.floor(fit);
+  // A whole number unless that would leave more than 15% of the frame empty
+  const scale = whole >= 1 && whole / fit >= 0.85 ? whole : fit;
+  const shownW = Math.max(1, Math.round(result.width * scale));
+  const shownH = Math.max(1, Math.round(result.height * scale));
 
   useEffect(() => {
     const c = art.current!;
@@ -52,7 +59,7 @@ const Preview: React.FC<PreviewProps> = ({ result, original, comparing }) => {
   }, [comparing, original, shownW, shownH]);
 
   return (
-    <div className="preview" ref={frame}>
+    <div className="result pane-body" ref={frame} style={{ padding: PAD }}>
       <div className="preview-stage" style={{ width: shownW, height: shownH }}>
         <canvas ref={art} className="preview-art" style={{ width: shownW, height: shownH }} />
         {comparing && original && <canvas ref={photo} className="preview-photo" style={{ width: shownW, height: shownH }} />}

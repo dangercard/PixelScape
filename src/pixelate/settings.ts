@@ -2,11 +2,114 @@
 
 export type Look = 'bright' | 'faded';
 
+/**
+ * How colors between the palette's are drawn: 'none' takes the nearest color; 'bayer…' nudges pixels by a
+ * repeating n × n pattern (ordered dithering); the rest pass each pixel's error on to its neighbors
+ */
+export type Dither =
+  | 'none'
+  | 'bayer2'
+  | 'bayer4'
+  | 'bayer8'
+  | 'floyd-steinberg'
+  | 'atkinson'
+  | 'sierra-lite'
+  | 'stucki'
+  | 'riemersma';
+
+export const DITHERS: { id: Dither; label: string; group?: string }[] = [
+  { id: 'none', label: 'None (flat colors)' },
+  { id: 'bayer2', label: 'Checker 2×2 (bold)', group: 'Patterned' },
+  { id: 'bayer4', label: 'Crosshatch 4×4 (retro)', group: 'Patterned' },
+  { id: 'bayer8', label: 'Fine 8×8 (smooth)', group: 'Patterned' },
+  { id: 'atkinson', label: 'Atkinson (light, crisp)', group: 'Scattered' },
+  { id: 'sierra-lite', label: 'Sierra Lite (fine)', group: 'Scattered' },
+  { id: 'floyd-steinberg', label: 'Floyd–Steinberg (classic)', group: 'Scattered' },
+  { id: 'stucki', label: 'Stucki (smooth)', group: 'Scattered' },
+  { id: 'riemersma', label: 'Riemersma (organic)', group: 'Scattered' },
+];
+
+
+/** How "nearest palette color" is judged: by how different colors look, or by plain RGB (faster) */
+export type Matching = 'perceptual' | 'rgb';
+
+/** Lines along the edges between color areas: off, a darker shade of each color, or the palette's darkest */
+export type Outline = 'off' | 'shade' | 'darkest';
+
+/** Fixed palettes, as 0xRRGGBB */
+export const PALETTES: { id: string; label: string; colors: number[] }[] = [
+  { id: '1bit', label: '1-bit (black and white)', colors: [0x000000, 0xffffff] },
+  { id: 'grey4', label: 'Greyscale (4)', colors: [0x000000, 0x555555, 0xaaaaaa, 0xffffff] },
+  { id: 'green4', label: 'Handheld green (4)', colors: [0x0f380f, 0x306230, 0x8bac0f, 0x9bbc0f] },
+  {
+    id: 'pico8',
+    label: 'PICO-8 (16)',
+    colors: [
+      0x000000, 0x1d2b53, 0x7e2553, 0x008751, 0xab5236, 0x5f574f, 0xc2c3c7, 0xfff1e8, 0xff004d, 0xffa300, 0xffec27,
+      0x00e436, 0x29adff, 0x83769c, 0xff77a8, 0xffccaa,
+    ],
+  },
+  {
+    id: 'sweetie16',
+    label: 'Sweetie 16',
+    colors: [
+      0x1a1c2c, 0x5d275d, 0xb13e53, 0xef7d57, 0xffcd75, 0xa7f070, 0x38b764, 0x257179, 0x29366f, 0x3b5dc9, 0x41a6f6,
+      0x73eff7, 0xf4f4f4, 0x94b0c2, 0x566c86, 0x333c57,
+    ],
+  },
+];
+
+/** Every #RRGGBB (or RRGGBB) in `text`, without repeats */
+export const parseHexes = (text: string) => [...new Set([...text.matchAll(/#?\b([0-9a-f]{6})\b/gi)].map((m) => parseInt(m[1], 16)))];
+
+/**
+ * What goes behind the subject: 'keep' leaves the photo as it is (only areas already transparent in the file stay
+ * transparent); 'transparent', 'color' (solid) and 'gradient' (top to bottom, smooth) replace the background;
+ * 'fade' keeps it but washed out and flat, so the subject stands out
+ */
+export type BackgroundFill = 'keep' | 'transparent' | 'color' | 'gradient' | 'fade';
+
+/**
+ * Which of the photo's pixels are background, on a small copy covering the whole photo (see background.ts):
+ * 0 = subject, 1 = picked as background, 2 = transparent in the file. `id` changes whenever the mask does.
+ */
+export interface BackgroundMask {
+  id: number;
+  w: number;
+  h: number;
+  data: Uint8Array;
+}
+
+export type SubjectOutline = 'off' | 'dark' | 'white';
+
+export interface Background {
+  fill: BackgroundFill;
+  /** 'color': the color; 'gradient': the top's (0xRRGGBB) */
+  color: number;
+  /** 'gradient': the bottom's */
+  color2: number;
+  /** A line around the subject, on the background side: in the palette's darkest color, or white (a sticker's edge) */
+  outline: SubjectOutline;
+  /** How many pixels thick */
+  outlineWidth: number;
+  mask: BackgroundMask | null;
+}
+
 export interface Settings {
   width: number;
   height: number;
   look: Look;
+  /** How many colors the automatic palette picks */
   colors: number;
+  /** A fixed palette (0xRRGGBB) to use instead of picking one; null picks one from the photo */
+  palette: number[] | null;
+  dither: Dither;
+  /** How strongly dithering mixes colors (0–1) */
+  ditherStrength: number;
+  matching: Matching;
+  outline: Outline;
+  /** How different two areas must look (CIE76 ΔE) to get a line between them; lower draws more lines */
+  outlineContrast: number;
   /** The crop, in the photo's pixels */
   crop: { x: number; y: number; w: number; h: number };
   saturation: number;
@@ -18,9 +121,14 @@ export interface Settings {
   shadows: number;
   /** Bright only: turn a grey sky blue */
   sky: boolean;
+  /** Bright only: how far down the picture (0–1) the sky can reach */
+  skyReach: number;
+  /** Bright only: how much of the brightest sky stays white as clouds (0–1) */
+  clouds: number;
   /** Bright only: how much detail is smoothed away (vpet uses 3) */
   smoothing: number;
-  /** Clean up single stray pixels after the palette */
+  background: Background;
+  /** Clean up single stray pixels after the palette (skipped while dithering, which it would undo) */
   despeckle: boolean;
 }
 

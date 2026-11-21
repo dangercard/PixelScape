@@ -1,8 +1,33 @@
 .app {
-  max-width: 1180px;
+  max-width: 1440px;
   margin: 0 auto;
   padding: 24px 16px 40px;
   min-height: 100vh;
+}
+
+/*
+ * Editing, on a wide screen: the page fills the window exactly and doesn't scroll; only the controls column does,
+ * on its own. So the photo and the result never move, however far the controls are scrolled.
+ */
+@media (min-width: 901px) {
+  .app.editing {
+    height: 100dvh;
+    min-height: 0;
+    padding-bottom: 16px;
+    display: flex;
+    flex-direction: column;
+  }
+  .app.editing .work {
+    flex: 1;
+    min-height: 0;
+    align-items: stretch;
+  }
+  .app.editing .controls {
+    min-height: 0;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+    padding-right: 6px;
+  }
 }
 
 .app.dragging {
@@ -18,10 +43,21 @@
   letter-spacing: 0.02em;
 }
 
-.top p {
-  margin: 4px 0 20px;
-  color: var(--muted);
-  max-width: 60ch;
+/* Once a photo is open the header gets out of the way of the stage: one line, the title and a note beside it */
+.top.compact {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 16px;
+  margin-bottom: 10px;
+}
+
+.top.compact h1 {
+  font-size: 1.5rem;
+}
+
+.top-note {
+  font-size: 0.85rem;
 }
 
 h2 {
@@ -30,10 +66,6 @@ h2 {
   text-transform: uppercase;
   letter-spacing: 0.1em;
   color: var(--muted);
-}
-
-.column > h2:first-child {
-  margin-top: 0;
 }
 
 .muted {
@@ -79,32 +111,114 @@ h2 {
   color: var(--accent);
 }
 
-.drop-tip {
-  margin-top: 10px;
-  font-size: 0.85rem;
-  color: var(--muted);
-}
-
-/* Working */
+/*
+ * Working: the stage (photo and result) on the left, kept in view while the controls on the right scroll. The
+ * panes are stacked for wide art and side by side for tall art, each a fixed frame: what's inside fits the frame,
+ * never the other way round, so nothing moves when the art's size changes.
+ */
 .work {
   display: grid;
-  grid-template-columns: minmax(0, 5fr) minmax(0, 7fr);
+  grid-template-columns: minmax(0, 1fr) minmax(300px, 380px);
   gap: 24px;
   align-items: start;
 }
 
-@media (max-width: 820px) {
+.stage {
+  display: grid;
+  gap: 16px;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* The result gets the larger share */
+.work.stacked .stage {
+  grid-template-rows: minmax(0, 2fr) minmax(0, 3fr);
+}
+
+.work.side .stage {
+  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
+}
+
+.pane {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.pane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 34px;
+}
+
+.pane-head h2 {
+  margin: 0;
+}
+
+/* A box the pane's contents are sized against (container query units), filling the space the pane has */
+.pane-body {
+  container-type: size;
+  min-height: 0;
+  min-width: 0;
+  display: grid;
+  place-items: center;
+}
+
+.pane-foot {
+  margin-top: 0;
+}
+
+.controls {
+  min-width: 0;
+  padding-bottom: 24px;
+}
+
+.controls-group.background > h2:first-child,
+.controls-group.background > .error:first-child + h2 {
+  margin-top: 0;
+}
+
+/*
+ * Narrow: one column, the page scrolls as usual, the panes a fixed height. In order: the photo, the background
+ * controls (the background is picked on the photo), the result, then the rest of the controls under it.
+ */
+@media (max-width: 900px) {
   .work {
     grid-template-columns: minmax(0, 1fr);
   }
-  /* The result first on a phone */
-  .work .column:last-child {
-    order: -1;
+  .stage,
+  .work.stacked .stage,
+  .work.side .stage {
+    grid-template-rows: none;
+    grid-template-columns: minmax(0, 1fr);
   }
-}
-
-.column {
-  min-width: 0;
+  .stage,
+  .controls {
+    display: contents;
+  }
+  .stage .pane:first-child {
+    order: 1;
+  }
+  .controls-group.background {
+    order: 2;
+  }
+  .stage .pane:last-child {
+    order: 3;
+  }
+  .controls-group.rest {
+    order: 4;
+    padding-bottom: 24px;
+  }
+  .controls-group.rest > h2:first-child {
+    margin-top: 0;
+  }
+  .pane-body {
+    height: 48vh;
+  }
 }
 
 .crop-photo {
@@ -116,11 +230,15 @@ h2 {
   touch-action: none;
 }
 
+.crop-photo {
+  max-width: 100%;
+  max-height: 100%;
+}
+
 .crop-photo img {
+  display: block;
   width: 100%;
-  height: auto;
-  max-height: 60vh;
-  object-fit: contain;
+  height: 100%;
 }
 
 .crop-rect {
@@ -141,27 +259,20 @@ h2 {
 }
 
 .result {
-  padding: 12px;
   border: 1px solid var(--line);
   border-radius: 12px;
-  background:
-    repeating-conic-gradient(var(--surface) 0 25%, var(--bg) 0 50%) 0 0 / 16px 16px;
+  background: var(--surface);
 }
 
 .result-empty {
-  display: grid;
-  place-items: center;
-  min-height: 180px;
   color: var(--muted);
 }
 
-.preview {
-  display: flex;
-  justify-content: center;
-}
-
+/* The checkerboard is behind the art only, so transparency reads as part of it and the frame's spare room doesn't */
 .preview-stage {
   position: relative;
+  background:
+    repeating-conic-gradient(var(--line) 0 25%, var(--bg) 0 50%) 0 0 / 16px 16px;
 }
 
 .preview-art,
@@ -177,11 +288,13 @@ h2 {
 }
 
 .status {
-  min-height: 1.4em;
-  margin-top: 8px;
   font-size: 0.85rem;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+  text-align: right;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .actions {
@@ -189,7 +302,12 @@ h2 {
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
-  margin-top: 10px;
+}
+
+.button.small {
+  min-height: 32px;
+  padding: 4px 12px;
+  font-size: 0.88rem;
 }
 
 .spacer {
@@ -217,10 +335,6 @@ h2 {
   border-color: var(--line);
   color: var(--text);
   font-weight: 500;
-}
-
-.column > .button.ghost {
-  margin-top: 10px;
 }
 
 .button:disabled {
@@ -372,8 +486,322 @@ h2 {
   border: 1px solid rgba(0, 0, 0, 0.25);
 }
 
-.foot {
-  margin-top: 40px;
-  font-size: 0.82rem;
-  text-align: center;
+/* Palette and dithering */
+.fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
+  gap: 10px;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.field select {
+  width: 100%;
+  color: var(--text);
+}
+
+.hexes {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 10px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
+.hexes textarea {
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--surface);
+  color: var(--text);
+  font: 0.85rem/1.4 ui-monospace, monospace;
+  resize: vertical;
+}
+
+/* The More settings toggle */
+.link.disclosure {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.chevron {
+  transition: transform 0.15s ease;
+}
+
+.disclosure[aria-expanded='true'] .chevron {
+  transform: rotate(180deg);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .chevron {
+    transition: none;
+  }
+}
+
+.check input:disabled {
+  opacity: 0.5;
+}
+
+.note {
+  margin: 4px 0 0;
+  font-size: 0.8rem;
+}
+
+/* Settings that belong to the one above them */
+.sub {
+  padding-left: 12px;
+  border-left: 2px solid var(--line);
+}
+
+/* Background: what's picked, tinted over the photo; while picking, the photo takes clicks instead of the crop */
+.crop-tint {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  image-rendering: pixelated;
+}
+
+.crop-photo.picking {
+  cursor: crosshair;
+}
+
+.crop-photo.picking .crop-rect {
+  pointer-events: none;
+}
+
+.bg-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.bg-tools .button {
+  min-height: 34px;
+  padding: 4px 12px;
+}
+
+.button.on {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.colors {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  margin: 10px 0 12px;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.colors label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.colors input[type='color'] {
+  width: 36px;
+  height: 28px;
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: none;
+  cursor: pointer;
+}
+
+.swatches {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.swatches button {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid rgba(0, 0, 0, 0.25);
+  border-radius: 3px;
+  cursor: pointer;
+}
+
+.note.hint {
+  margin-top: 8px;
+}
+
+/* The landing page: what it's for, a place to drop a photo, and an example of each thing it makes */
+.landing {
+  display: grid;
+  gap: 28px;
+}
+
+.lede {
+  margin: 4px 0 16px;
+  max-width: 62ch;
+  font-size: 1.1rem;
+}
+
+.landing .drop {
+  min-height: 200px;
+}
+
+.examples {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+/* A landscape's card takes the whole row, images on the left and the text beside them */
+.example.wide {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr);
+}
+
+.example.wide .example-art {
+  /* As tall as a 4:3 photo at the width it gets, up to 340px, or the text beside it if that's taller */
+  height: auto;
+  min-height: clamp(200px, 24vw, 340px);
+  border-bottom: 0;
+  border-right: 1px solid var(--line);
+}
+
+.example.wide .example-body {
+  justify-content: center;
+}
+
+.example.wide .example-actions {
+  margin-top: 6px;
+}
+
+.example {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+/* The photo and what it became, side by side */
+.example-art {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+  /* One row the box's height, not the images': without it the row grows to fit a large photo and spills out */
+  grid-template-rows: minmax(0, 1fr);
+  gap: 12px;
+  /* As tall as two 3:4 photos at the width a half-row card gives them, up to 320px */
+  height: min(320px, calc((100vw - 48px) / 3));
+  padding: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.example-slot {
+  display: grid;
+  /* Likewise here, so the image's max-width and max-height are the box's */
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  min-width: 0;
+  min-height: 0;
+}
+
+.example-slot img {
+  display: block;
+  max-width: 100%;
+  max-height: 100%;
+  border-radius: 6px;
+}
+
+/* Pixel art keeps its hard edges when it's enlarged, with a checkerboard behind any transparency */
+.example-slot.after img {
+  image-rendering: pixelated;
+  border-radius: 0;
+  background: repeating-conic-gradient(var(--line) 0 25%, var(--bg) 0 50%) 0 0 / 16px 16px;
+}
+
+.placeholder {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: 100%;
+  border: 2px dashed var(--line);
+  border-radius: 8px;
+  color: var(--muted);
+  font-size: 0.85rem;
+  text-transform: uppercase;
+  letter-spacing: 0.1em;
+}
+
+.example-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px 16px 16px;
+}
+
+.example-body h3 {
+  margin: 0;
+  font-family: 'Pixelify Sans', system-ui, sans-serif;
+  font-size: 1.3rem;
+  font-weight: 600;
+}
+
+.example-body {
+  flex: 1;
+}
+
+.example-body p {
+  margin: 0;
+  color: var(--muted);
+}
+
+.example-body .error {
+  color: var(--danger);
+}
+
+.example-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 10px;
+}
+
+@media (max-width: 760px) {
+  .examples {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .example.wide {
+    display: flex;
+  }
+  .landing .drop {
+    min-height: 140px;
+  }
+  /* One card per row: each box as tall as its photos at the width they get (two 4:3, or two 3:4 up to 320px) */
+  .example-art {
+    height: min(320px, calc((100vw - 68px) * 0.667 + 24px));
+  }
+  .example.wide .example-art {
+    min-height: 0;
+    height: calc((100vw - 68px) * 0.375 + 24px);
+    border-right: 0;
+    border-bottom: 1px solid var(--line);
+  }
+}
+
+.field.spaced {
+  margin-top: 12px;
 }
