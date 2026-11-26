@@ -454,32 +454,89 @@ function subjectRing(mask: Uint8Array, w: number, h: number, width: number) {
   return ring;
 }
 
+/** Whether pixel `i` is next to (all 8 around) one on the other side of `outside` */
+function onEdge(outside: Uint8Array, i: number, x: number, y: number, w: number, h: number) {
+  for (let dy = -1; dy <= 1; dy++)
+    for (let dx = -1; dx <= 1; dx++) {
+      const nx = x + dx;
+      const ny = y + dy;
+      if ((dx || dy) && nx >= 0 && ny >= 0 && nx < w && ny < h && outside[ny * w + nx] !== outside[i]) return true;
+    }
+  return false;
+}
+
 /**
  * The picture's RGBA pixels (width × height) in a palette: out come the final pixels and the colors used. `mask` is
  * the background mask at this size (see mask.ts): background that won't be shown is left out of the palette, the
  * dithering and the cleanup, then filled (transparent, a color or a gradient); a faded background is drawn flat.
+ * `cover`, when anti-aliasing, is how much of each pixel the subject (with its line) covers (see coverFor): along the
+ * edge between what's drawn and hidden background, on both sides, a pixel is the subject's (or line's) color that
+ * much over the fill, or that opaque over transparency.
+ * `behind`, for an 'image' background, is the backdrop's pixels: they take the hidden background's place and are
+ * treated like the subject's (in the palette, dithering, cleanup and outlines), so the two come out as one scene.
+ * `shadow` is the subject's drop shadow (see shadow.ts), 0–1 at each pixel: the background is that much darker there
+ * (a backdrop before the palette, so the shadow is in the palette's colors; a color or gradient after; over
+ * transparency, the palette's darkest color that opaque).
  */
-export function quantize(px: Px, w: number, h: number, s: Settings, progress: Progress, mask: Uint8Array | null = null) {
+export function quantize(
+  px: Px,
+  w: number,
+  h: number,
+  s: Settings,
+  progress: Progress,
+  mask: Uint8Array | null = null,
+  cover: Float32Array | null = null,
+  behind: Px | null = null,
+  shadow: Float32Array | null = null,
+) {
   const bg = s.background;
   const hidden = mask && hiddenBy(mask, bg.fill);
+  // The subject's outline: background pixels within `outlineWidth` steps of the subject (sideways or up and down)
+  const ring = bg.outline !== 'off' && mask ? subjectRing(mask, w, h, bg.outlineWidth) : null;
+  // Hidden background the line doesn't cover: where the background shows
+  let outside: Uint8Array | null = null;
+  if (hidden) {
+    outside = new Uint8Array(w * h);
+    for (let i = 0; i < w * h; i++) if (hidden[i] && !ring?.[i]) outside[i] = 1;
+  }
+  /** A color with the shadow at pixel i on it */
+  const shade = (c: ArrayLike<number>, at: number, i: number): Rgb => {
+    const k = shadow ? 1 - shadow[i] : 1;
+    return [c[at] * k, c[at + 1] * k, c[at + 2] * k];
+  };
+  // With a backdrop, nothing is left out: the picture is the subject with the backdrop (shadow and all) where the
+  // background was
+  let scene = px;
+  if (behind && hidden) {
+    scene = new Uint8ClampedArray(px);
+    for (let i = 0; i < w * h; i++) {
+      if (!hidden[i]) continue;
+      const k = shadow ? 1 - shadow[i] : 1;
+      const o = i * 4;
+      scene[o] = behind[o] * k;
+      scene[o + 1] = behind[o + 1] * k;
+      scene[o + 2] = behind[o + 2] * k;
+    }
+  }
+  const left = behind ? null : hidden;
   progress('Choosing the palette');
-  const palette = choosePalette(px, s, hidden);
+  const palette = choosePalette(scene, s, left);
   const labs = palette.map((c) => rgbToLab(...c));
   const nearest = nearestFinder(palette, labs, s.matching);
 
   progress('Matching colors to the palette');
   // The undithered picture: the result when not dithering, and where outlines are found either way
-  let areas = flat(px, w, h, nearest);
-  if (hidden) for (let p = 0; p < areas.length; p++) if (hidden[p]) areas[p] = BG;
+  let areas = flat(scene, w, h, nearest);
+  if (left) for (let p = 0; p < areas.length; p++) if (left[p]) areas[p] = BG;
   if (s.despeckle) areas = despeckle(despeckle(areas, w, h), w, h);
 
   let idx = areas;
   if (s.dither !== 'none') {
     progress('Dithering');
     const strength = s.ditherStrength;
-    // All background stays flat: hidden, or faded (a pattern would only draw the eye to it)
-    const skip = mask && Uint8Array.from(mask, (v) => (v ? 1 : 0));
-    const sp = s.matching === 'perceptual' ? labSpace(px, w * h, labs) : rgbSpace(px, w * h, palette, nearest);
+    // All background stays flat: hidden, or faded (a pattern would only draw the eye to it); a backdrop is dithered
+    const skip = mask && !behind ? Uint8Array.from(mask, (v) => (v ? 1 : 0)) : null;
+    const sp = s.matching === 'perceptual' ? labSpace(scene, w * h, labs) : rgbSpace(scene, w * h, palette, nearest);
     if (s.dither === 'riemersma') idx = riemersma(sp, w, h, strength, skip);
     else if (s.dither.startsWith('bayer')) idx = ordered(sp, w, h, Number(s.dither.slice(5)), strength, skip);
     else idx = diffuse(sp, w, h, KERNELS[s.dither], strength, skip);
@@ -491,37 +548,63 @@ export function quantize(px: Px, w: number, h: number, s: Settings, progress: Pr
     idx = drawOutlines(idx, areas, w, h, labs, s.outline, s.outlineContrast);
   }
 
-  // The subject's outline: background pixels within `outlineWidth` steps of the subject (sideways or up and down)
   const darkest = labs.reduce((best, lab, k) => (lab[0] < labs[best][0] ? k : best), 0);
   const ringColor: Rgb = bg.outline === 'white' ? [255, 255, 255] : palette[darkest];
-  const ring = bg.outline !== 'off' && mask ? subjectRing(mask, w, h, bg.outlineWidth) : null;
 
-  const fill = bg.fill === 'color' || bg.fill === 'gradient' ? bg.fill : null;
+  const fill = bg.fill === 'color' || bg.fill === 'gradient' || (bg.fill === 'image' && behind) ? bg.fill : null;
   const top = toRgb(bg.color);
   const bottom = toRgb(bg.color2);
   const gradient = fill === 'gradient' ? gradientRows(top, bottom, h) : null;
 
   const out = new Uint8ClampedArray(w * h * 4);
   const used = new Set<number>();
-  // A gradient's in-between colors (one a row) aren't counted as colors used: only its two ends
-  let gradientShown = false;
+  const count = (c: Rgb) => used.add((c[0] << 16) | (c[1] << 8) | c[2]);
+  // A gradient's in-between colors (one a row) aren't counted as colors used, only its two ends; nor are the
+  // in-between colors of a shadow on a color or gradient, or of an anti-aliased edge
+  let fillShown = false;
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       const i = y * w + x;
       const o = i * 4;
-      let c: Rgb | null;
-      if (ring?.[i]) c = ringColor;
-      else if (hidden?.[i]) c = gradient ? gradient[y] : fill ? top : null;
-      else c = palette[idx[i]];
-      if (!c) continue; // Transparent: all zeros
-      out[o] = c[0];
-      out[o + 1] = c[1];
-      out[o + 2] = c[2];
-      out[o + 3] = 255;
-      if (gradient && hidden?.[i] && !ring?.[i]) gradientShown = true;
-      else used.add((c[0] << 16) | (c[1] << 8) | c[2]);
+      const isOut = outside?.[i] === 1;
+      // In front: the line, or the subject (all of the pixel, or, anti-aliasing its edge, the part it covers)
+      let front: Rgb | null = ring?.[i] ? ringColor : isOut ? null : palette[idx[i]];
+      let part = front ? 1 : 0;
+      if (cover && outside && cover[i] > 0 && cover[i] < 1 && onEdge(outside, i, x, y, w, h)) {
+        part = cover[i];
+        // For background, the line's color, or the subject's carried into it
+        if (!front) front = ring ? ringColor : palette[nearest(px[o], px[o + 1], px[o + 2])];
+      }
+      if (part === 1) {
+        out.set(front!, o);
+        out[o + 3] = 255;
+        count(front!);
+        continue;
+      }
+      // Behind: the background, with the shadow on it
+      let back: Rgb | null = null;
+      let backAlpha = 1;
+      if (behind) {
+        // The backdrop's own pixels are already shaded and in the palette; under the subject's edge, worked out here
+        back = isOut ? palette[idx[i]] : palette[nearest(...shade(behind, o, i))];
+        if (isOut && !part) count(back);
+      } else if (fill) {
+        const base = gradient ? gradient[y] : top;
+        back = shadow ? shade(base, 0, i) : base;
+        fillShown = true;
+      } else if (shadow && shadow[i] > 0) {
+        back = palette[darkest];
+        backAlpha = shadow[i];
+      } else backAlpha = 0;
+      // The two together (`front` over `back`)
+      const alpha = part + backAlpha * (1 - part);
+      if (alpha <= 0) continue; // Transparent: all zeros
+      for (let k = 0; k < 3; k++) out[o + k] = Math.round(((front?.[k] ?? 0) * part + (back?.[k] ?? 0) * backAlpha * (1 - part)) / alpha);
+      out[o + 3] = Math.round(255 * alpha);
+      if (front && part > 0 && !fill && !behind) count(front);
+      if (back && !fill && !behind) count(back);
     }
   }
-  if (gradientShown) for (const c of [top, bottom]) used.add((c[0] << 16) | (c[1] << 8) | c[2]);
+  if (fillShown) for (const c of fill === 'gradient' ? [top, bottom] : [top]) count(c);
   return { pixels: out, palette: [...used] };
 }

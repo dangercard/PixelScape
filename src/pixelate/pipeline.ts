@@ -13,8 +13,9 @@
  */
 import { labToBytes, rgbToLab } from './color';
 import { blurTwice } from './blur-pool';
-import { extendInto, hiddenBy, maskFor } from './mask';
+import { coverFor, extendInto, hiddenBy, maskFor, withEdge } from './mask';
 import { quantize } from './quantize';
+import { shadowOf, takesShadow } from './shadow';
 import type { Settings } from './settings';
 
 type Px = Uint8ClampedArray;
@@ -171,15 +172,75 @@ export type Progress = (step: string) => void;
 const memo: {
   base?: { key: string; px: Px; mask: Uint8Array | null; painted: Uint8Array | null };
   colored?: { key: string; px: Px; mask: Uint8Array | null };
-} = {};
+  cover?: { key: string; cover: Float32Array };
+  /**
+   * The backdrop ('image' background) at the art's size, through the same steps as the photo: [the full version,
+   * the draft] (see Settings), kept apart so letting go of a slider that didn't move finds the full one still there
+   */
+  backdrop: ({ key: string; px: Px } | undefined)[];
+  backdropBase: ({ key: string; px: Px } | undefined)[];
+} = { backdrop: [], backdropBase: [] };
 
 /** A new photo: nothing made from the last one can be reused */
 export function forgetPhoto() {
   memo.base = memo.colored = undefined;
 }
 
-/** The whole conversion: the photo in, the pixel art's RGBA pixels (width × height) and its palette out */
-export async function pixelate(photo: ImageBitmap, s: Settings, progress: Progress = () => {}) {
+/**
+ * The part of a `w` × `h` picture that fills an `aspect`-shaped frame: at `zoom` 1 all of one side, smaller as it
+ * zooms in, centered at `cx`, `cy` (0–1 across and down) as near as it can be while staying inside the picture
+ */
+function fillRect(w: number, h: number, aspect: number, zoom = 1, cx = 0.5, cy = 0.5): Settings['crop'] {
+  const z = Math.max(1, zoom);
+  const fw = (w / h > aspect ? h * aspect : w) / z;
+  const fh = fw / aspect;
+  const x = Math.min(w - fw, Math.max(0, cx * w - fw / 2));
+  const y = Math.min(h - fh, Math.max(0, cy * h - fh / 2));
+  return { x, y, w: fw, h: fh };
+}
+
+/**
+ * The backdrop through the photo's steps, so the two match: cut to the art's shape and shrunk to the working size,
+ * for the bright look smoothed and blurred, then the color steps, at the art's size. The color steps' match to the
+ * game colors is worked out from the backdrop's own colors.
+ */
+async function backdropPixels(backdrop: ImageBitmap, s: Settings, id: number, bright: boolean, w: number, h: number, progress: Progress) {
+  const { width, height } = s;
+  const bg = s.background;
+  const place = [bg.backdropZoom, bg.backdropX, bg.backdropY] as const;
+  // The draft (see Settings) only differs for the bright look: the faded one has no blur to skip
+  const draft = bright && !!s.draft;
+  if (draft) {
+    w = width;
+    h = height;
+  }
+  const slot = draft ? 1 : 0;
+  const baseKey = JSON.stringify([id, place, s.look, width, height, bright && s.smoothing, draft]);
+  if (memo.backdropBase[slot]?.key !== baseKey) {
+    progress('Shrinking the backdrop');
+    const base = resize(backdrop, w, h, fillRect(backdrop.width, backdrop.height, width / height, ...place));
+    let px: Px;
+    if (bright && !draft) {
+      const small = s.smoothing > 1 ? resize(base, Math.max(1, Math.round(w / s.smoothing)), Math.max(1, Math.round(h / s.smoothing))) : base;
+      px = await blurTwice(pixelsOf(s.smoothing > 1 ? resize(small, w, h) : base), w, h);
+    } else px = pixelsOf(base);
+    memo.backdropBase[slot] = { key: baseKey, px };
+  }
+  const key = JSON.stringify([baseKey, s.saturation, s.contrast, s.brightness, bright && [s.sky, s.skyReach, s.clouds, s.match, s.shadows]]);
+  let done = memo.backdrop[slot];
+  if (done?.key !== key) {
+    let px = colorSteps(memo.backdropBase[slot]!.px, w, h, s, bright, null, null);
+    if (w !== width) px = pixelsOf(resize(canvasFrom(px, w, h), width, height));
+    done = memo.backdrop[slot] = { key, px };
+  }
+  return done.px;
+}
+
+/**
+ * The whole conversion: the photo in, the pixel art's RGBA pixels (width × height) and its palette out. `backdrop` is
+ * the picture for an 'image' background.
+ */
+export async function pixelate(photo: ImageBitmap, s: Settings, progress: Progress = () => {}, backdrop: ImageBitmap | null = null) {
   const { width, height } = s;
   const bright = s.look === 'bright';
   // The bright look works at twice the size, then shrinks it
@@ -188,7 +249,15 @@ export async function pixelate(photo: ImageBitmap, s: Settings, progress: Progre
 
   const bg = s.background;
   // What the background changes before the palette: which pixels it covers, and whether it's faded or hidden
-  const maskKey = bg.mask && [bg.mask.id, bg.fill === 'fade'];
+  // Anti-aliasing the subject's edge (see Background)
+  const soft = bg.antiAlias;
+  const maskKey = bg.mask && [bg.mask.id, bg.fill === 'fade', soft];
+  // What's hidden at a stage twice the art's size; when anti-aliasing, with the subject's outermost art pixel, so it
+  // takes the subject's colors from further in instead of the photo's blend with the old background
+  const hide = (m: Uint8Array, W: number, H: number) => {
+    const hidden = hiddenBy(m, bg.fill);
+    return soft && hidden.includes(1) ? withEdge(hidden, m, W, H, 2) : hidden;
+  };
   const baseKey = JSON.stringify([s.look, width, height, s.crop, bright && s.smoothing, maskKey]);
   if (memo.base?.key !== baseKey) {
     progress('Shrinking');
@@ -196,7 +265,7 @@ export async function pixelate(photo: ImageBitmap, s: Settings, progress: Progre
     let painted: Uint8Array | null = null;
     const mask = bg.mask && maskFor(bg.mask, s.crop, photo.width, photo.height, w, h);
     if (!bright) {
-      const hidden = bg.mask && hiddenBy(maskFor(bg.mask, s.crop, photo.width, photo.height, w * 2, h * 2), bg.fill);
+      const hidden = bg.mask && hide(maskFor(bg.mask, s.crop, photo.width, photo.height, w * 2, h * 2), w * 2, h * 2);
       if (hidden?.includes(1)) {
         // Shrunk straight to size, the subject's edge pixels would blend in the old background's colors: at twice
         // the size, the background takes the subject's colors first, then the shrink blends only those
@@ -208,7 +277,7 @@ export async function pixelate(photo: ImageBitmap, s: Settings, progress: Progre
       let base = resize(photo, w, h, s.crop);
       // Background that won't be shown takes the subject's colors first, as far as smoothing and the blur reach,
       // so they don't pull its colors into the subject's edges
-      const hidden = mask && hiddenBy(mask, bg.fill);
+      const hidden = mask && hide(mask, w, h);
       if (hidden?.includes(1)) {
         const filled = pixelsOf(base);
         painted = extendInto(filled, hidden, w, h, Math.ceil(s.smoothing * 2) + 10);
@@ -239,5 +308,17 @@ export async function pixelate(photo: ImageBitmap, s: Settings, progress: Progre
     memo.colored = { key: colorKey, px, mask };
   }
 
-  return quantize(memo.colored.px, width, height, s, progress, memo.colored.mask);
+  // How much of each pixel the subject, with the line around it if there is one, covers: for anti-aliasing, and the
+  // shape that casts the shadow
+  const shadowed = bg.shadow && takesShadow(bg.fill);
+  const grow = bg.outline === 'off' ? 0 : Math.max(1, bg.outlineWidth);
+  const coverKey = (soft || shadowed) && bg.mask && JSON.stringify([baseKey, bg.fill, grow]);
+  if (coverKey && memo.cover?.key !== coverKey)
+    memo.cover = { key: coverKey, cover: coverFor(bg.mask!, s.crop, photo.width, photo.height, width, height, bg.fill, grow) };
+  const shadow = shadowed && coverKey ? shadowOf(memo.cover!.cover, width, height, bg) : null;
+
+  const behind =
+    bg.fill === 'image' && bg.mask && backdrop && bg.backdropId ? await backdropPixels(backdrop, s, bg.backdropId, bright, w, h, progress) : null;
+
+  return quantize(memo.colored.px, width, height, s, progress, memo.colored.mask, soft && coverKey ? memo.cover!.cover : null, behind, shadow);
 }

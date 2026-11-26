@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { type Analysis, analyse, backgroundMask, type Seed } from './background';
+import { type Analysis, analyse, backgroundMask, pickPreview, type Seed } from './background';
 import CropView from './components/CropView';
 import { type Crop, cropRect } from './crop';
 import Preview from './components/Preview';
 import { downloadPng } from './download';
+import { HEIC, IMAGE_NAME, loadPhoto } from './photo';
+import { hexLines, PALETTE_FILES, readPaletteFile } from './paletteFile';
+import { SHADOW_DIRECTIONS, takesShadow } from './pixelate/shadow';
 import {
   DITHERS,
   type BackgroundFill,
@@ -62,6 +65,17 @@ const App: React.FC = () => {
   /** 'auto', a preset palette's id, or 'custom' */
   const [paletteId, setPaletteId] = useState('auto');
   const [customHexes, setCustomHexes] = useState('#1a1c2c #5d275d #b13e53 #ef7d57 #ffcd75 #a7f070 #38b764 #257179');
+  /** Why the last palette file couldn't be used, or a note on the one that was */
+  const [paletteNote, setPaletteNote] = useState<{ text: string; error: boolean } | null>(null);
+  const loadPalette = async (file: File) => {
+    try {
+      const colors = await readPaletteFile(file);
+      setCustomHexes(hexLines(colors));
+      setPaletteNote({ text: `Loaded ${colors.length} colors from ${file.name}`, error: false });
+    } catch (e) {
+      setPaletteNote({ text: e instanceof Error ? e.message : String(e), error: true });
+    }
+  };
   /** Palette and line choices: kept when the look changes or is reset */
   const [style, setStyle] = useState(DEFAULT_STYLE);
   const restyle = <K extends keyof typeof style>(key: K, value: (typeof style)[K]) => setStyle((st) => ({ ...st, [key]: value }));
@@ -74,6 +88,44 @@ const App: React.FC = () => {
   const [bgColor2, setBgColor2] = useState(DEFAULT_BACKGROUND.color2);
   const [bgOutline, setBgOutline] = useState<SubjectOutline>(DEFAULT_BACKGROUND.outline);
   const [bgOutlineWidth, setBgOutlineWidth] = useState(DEFAULT_BACKGROUND.outlineWidth);
+  const [antiAlias, setAntiAlias] = useState(DEFAULT_BACKGROUND.antiAlias);
+  const shadowChoices = (bg: typeof DEFAULT_BACKGROUND) => ({
+    shadow: bg.shadow,
+    shadowDirection: bg.shadowDirection,
+    shadowDistance: bg.shadowDistance,
+    shadowSoftness: bg.shadowSoftness,
+    shadowStrength: bg.shadowStrength,
+  });
+  /** The drop shadow's choices (see Background) */
+  const [shadow, setShadow] = useState(() => shadowChoices(DEFAULT_BACKGROUND));
+  const setShadowPart = <K extends keyof typeof shadow>(key: K, value: (typeof shadow)[K]) => setShadow((old) => ({ ...old, [key]: value }));
+  /** The picture behind the subject, for an 'image' background */
+  const [backdrop, setBackdrop] = useState<{ id: number; bitmap: ImageBitmap; name: string } | null>(null);
+  const [backdropError, setBackdropError] = useState<string | null>(null);
+  const centered = { backdropZoom: DEFAULT_BACKGROUND.backdropZoom, backdropX: DEFAULT_BACKGROUND.backdropX, backdropY: DEFAULT_BACKGROUND.backdropY };
+  /** Where the picture behind sits: how far zoomed in, and the point of it at the middle (see Background) */
+  const [placement, setPlacement] = useState(centered);
+  /** While a placement slider is held, the picture is shown as a quick draft (see Settings) */
+  const [placing, setPlacing] = useState(false);
+  const openBackdrop = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const { bitmap, url } = await loadPhoto(file);
+      URL.revokeObjectURL(url);
+      // The converter frees the one it had when this one reaches it; the page's old one is left to the browser to free
+      // (closing it here could break a request still waiting to send it)
+      setBackdrop((old) => ({ id: (old?.id ?? 0) + 1, bitmap, name: file.name }));
+      // A new picture starts whole and centered
+      setPlacement(centered);
+      setBackdropError(null);
+    } catch {
+      setBackdropError(
+        HEIC.test(file.type) || /\.hei[cf]$/i.test(file.name)
+          ? "This browser can't open HEIC photos. Try it in Safari, or save the picture as a JPG first."
+          : "That picture couldn't be opened. Try a JPG, PNG or WebP.",
+      );
+    }
+  };
   const [seeds, setSeeds] = useState<Seed[]>([]);
   const [tolerance, setTolerance] = useState(DEFAULT_BACKGROUND.tolerance);
   const [picking, setPicking] = useState(false);
@@ -98,6 +150,9 @@ const App: React.FC = () => {
     setBgColor2(bg.color2);
     setBgOutline(bg.outline);
     setBgOutlineWidth(bg.outlineWidth);
+    setAntiAlias(bg.antiAlias);
+    setShadow(shadowChoices(bg));
+    setPlacement({ backdropZoom: bg.backdropZoom, backdropX: bg.backdropX, backdropY: bg.backdropY });
     setTolerance(bg.tolerance);
     // Background picked on another photo means nothing on this one
     const picked = example ? (recipe.seeds ?? []) : [];
@@ -114,14 +169,15 @@ const App: React.FC = () => {
    */
   const open = useCallback(async (file: File | undefined, recipe?: Recipe, example = false) => {
     if (!file) return;
-    if (!file.type.startsWith('image/')) {
+    // Some systems give a file no type (HEIC, often): its name says what it is
+    if (!file.type.startsWith('image/') && !IMAGE_NAME.test(file.name)) {
       setLoadError("That doesn't look like a picture. Try a JPG, PNG or WebP.");
       return;
     }
     try {
-      const bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      const { bitmap, url } = await loadPhoto(file);
       // Made here, not in the state update: React may run an update twice, and these are costly or must be freed
-      const next = { bitmap, url: URL.createObjectURL(file), name: file.name.replace(/\.[^.]+$/, '') || 'picture', analysis: analyse(bitmap) };
+      const next = { bitmap, url, name: file.name.replace(/\.[^.]+$/, '') || 'picture', analysis: analyse(bitmap) };
       setPhoto((old) => {
         if (old && old.url !== next.url) URL.revokeObjectURL(old.url);
         return next;
@@ -138,7 +194,11 @@ const App: React.FC = () => {
       }
       setLoadError(null);
     } catch {
-      setLoadError("That picture couldn't be opened. Try a JPG, PNG or WebP.");
+      setLoadError(
+        HEIC.test(file.type) || /\.hei[cf]$/i.test(file.name)
+          ? "This browser can't open HEIC photos (the iPhone's usual format). Try it in Safari, or save the photo as a JPG first."
+          : "That picture couldn't be opened. Try a JPG, PNG or WebP.",
+      );
     }
   }, [applyRecipe]);
 
@@ -172,9 +232,18 @@ const App: React.FC = () => {
     () => (photo ? backgroundMask(photo.analysis, usePicks ? seeds : [], tolerance) : null),
     [photo, seeds, tolerance, usePicks],
   );
+  /** While picking: what a click at a spot would pick (see CropView); nothing on a spot that's picked already */
+  const previewPick = useMemo(() => {
+    if (!photo || !usePicks || !picking) return undefined;
+    return (x: number, y: number) => {
+      const m = bgMask;
+      if (m && m.data[Math.min(m.h - 1, Math.floor(y * m.h)) * m.w + Math.min(m.w - 1, Math.floor(x * m.w))]) return null;
+      return pickPreview(photo.analysis, { x, y }, tolerance);
+    };
+  }, [photo, usePicks, picking, tolerance, bgMask]);
   const background = useMemo(
-    () => ({ fill: bgFill, color: bgColor, color2: bgColor2, outline: bgOutline, outlineWidth: bgOutlineWidth, mask: bgMask }),
-    [bgFill, bgColor, bgColor2, bgOutline, bgOutlineWidth, bgMask],
+    () => ({ fill: bgFill, color: bgColor, color2: bgColor2, outline: bgOutline, outlineWidth: bgOutlineWidth, antiAlias, ...shadow, ...placement, mask: bgMask, backdropId: backdrop?.id ?? 0 }),
+    [bgFill, bgColor, bgColor2, bgOutline, bgOutlineWidth, antiAlias, shadow, placement, bgMask, backdrop],
   );
   const settings = useMemo<Settings | null>(
     () =>
@@ -187,10 +256,11 @@ const App: React.FC = () => {
         palette,
         ...style,
         background,
+        draft: placing,
       },
-    [rect, art.w, art.h, look, tune, palette, style, background],
+    [rect, art.w, art.h, look, tune, palette, style, background, placing],
   );
-  const { result, step, error } = useConverter(photo?.bitmap ?? null, settings);
+  const { result, step, error } = useConverter(photo?.bitmap ?? null, settings, bgFill === 'image' ? (backdrop?.bitmap ?? null) : null);
 
   const chooseLook = (l: Look) => {
     setLook(l);
@@ -215,7 +285,7 @@ const App: React.FC = () => {
       paletteId,
       ...(paletteId === 'custom' && { customHexes }),
       style,
-      background: { fill: bgFill, color: bgColor, color2: bgColor2, outline: bgOutline, outlineWidth: bgOutlineWidth, tolerance },
+      background: { fill: bgFill, color: bgColor, color2: bgColor2, outline: bgOutline, outlineWidth: bgOutlineWidth, antiAlias, ...shadow, ...placement, tolerance },
       seeds: seeds.map((p) => ({ x: round(p.x), y: round(p.y) })),
       scale,
     };
@@ -295,6 +365,7 @@ const App: React.FC = () => {
                 mask={usePicks ? bgMask : null}
                 picking={picking && usePicks}
                 onPick={(x, y) => setSeeds((list) => [...list, { x, y }])}
+                preview={previewPick}
               />
             </section>
             <section className="pane" aria-label="Result">
@@ -360,6 +431,7 @@ const App: React.FC = () => {
                     <option value="color">Solid color</option>
                     <option value="gradient">Gradient</option>
                     <option value="fade">Faded (keeps it, washed out)</option>
+                    <option value="image">Another picture…</option>
                   </select>
                 </span>
               </label>
@@ -378,9 +450,9 @@ const App: React.FC = () => {
                   </div>
                   <p className="note hint muted">
                     {picking
-                      ? 'Click on your photo to select the background.'
+                      ? 'Point at (or press on) the background in your photo: what you\'d pick shows in blue. Click (or let go) to pick it.'
                       : bgMask
-                        ? 'The selection is tinted pink on your photo. Pick more to add to it.'
+                        ? 'What\'s picked is tinted pink on your photo, with its edge outlined. Pick more to add to it.'
                         : 'Nothing is background yet: press Pick background, then click it in your photo.'}
                   </p>
                   <Slider
@@ -407,6 +479,65 @@ const App: React.FC = () => {
                       )}
                     </div>
                   )}
+                  {bgFill === 'image' && (
+                    <div className="palette-file">
+                      <label className="button ghost small">
+                        {backdrop ? 'Change picture…' : 'Choose a picture…'}
+                        <input
+                          type="file"
+                          accept="image/*"
+                          hidden
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            e.target.value = '';
+                            void openBackdrop(f);
+                          }}
+                        />
+                      </label>
+                      <span className={backdropError ? 'error' : 'muted'}>
+                        {backdropError ?? (backdrop ? backdrop.name : 'Until you choose one, the background is transparent')}
+                      </span>
+                    </div>
+                  )}
+                  {bgFill === 'image' && backdrop && (
+                    <div className="sub">
+                      <Slider
+                        label="Picture zoom"
+                        onHold={setPlacing}
+                        min={1}
+                        max={4}
+                        step={0.05}
+                        value={placement.backdropZoom}
+                        format={(v) => `${v.toFixed(1)}×`}
+                        onChange={(v) => setPlacement((p) => ({ ...p, backdropZoom: v }))}
+                      />
+                      <Slider
+                        label="Left to right"
+                        onHold={setPlacing}
+                        hint="Which part of the picture is in the middle, across"
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={placement.backdropX}
+                        format={percent}
+                        onChange={(v) => setPlacement((p) => ({ ...p, backdropX: v }))}
+                      />
+                      <Slider
+                        label="Top to bottom"
+                        onHold={setPlacing}
+                        hint="Which part of the picture is in the middle, down"
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={placement.backdropY}
+                        format={percent}
+                        onChange={(v) => setPlacement((p) => ({ ...p, backdropY: v }))}
+                      />
+                      <button className="link" disabled={placement.backdropZoom === 1 && placement.backdropX === 0.5 && placement.backdropY === 0.5} onClick={() => setPlacement(centered)}>
+                        Center it again
+                      </button>
+                    </div>
+                  )}
                   {bgFill === 'gradient' && (
                     <div className="colors">
                       <label>
@@ -424,18 +555,52 @@ const App: React.FC = () => {
               {!usePicks && photo.analysis.hasAlpha && <p className="note hint muted">The transparent parts of your picture stay transparent.</p>}
               {(usePicks || photo.analysis.hasAlpha) && (
                 <>
-                  <label className="field spaced">
-                    <span>Line around the subject</span>
-                    <span className="select">
-                      <select value={bgOutline} onChange={(e) => setBgOutline(e.target.value as SubjectOutline)}>
-                        <option value="off">None</option>
-                        <option value="dark">Dark</option>
-                        <option value="white">White (sticker edge)</option>
-                      </select>
-                    </span>
-                  </label>
+                  {/* The edge: the line around it, and anti-aliasing, side by side */}
+                  <div className="field-row">
+                    <label className="field">
+                      <span>Line around the subject</span>
+                      <span className="select">
+                        <select value={bgOutline} onChange={(e) => setBgOutline(e.target.value as SubjectOutline)}>
+                          <option value="off">None</option>
+                          <option value="dark">Dark</option>
+                          <option value="white">White (sticker edge)</option>
+                        </select>
+                      </span>
+                    </label>
+                    {((bgFill !== 'keep' && bgFill !== 'fade') || photo.analysis.hasAlpha) && (
+                      <label className="check" title="Pixels along the subject's edge (or its line's) are partly see-through, or blended into the background color, by how much of them it covers, so curves don't look stair-stepped">
+                        <input type="checkbox" checked={antiAlias} onChange={(e) => setAntiAlias(e.target.checked)} />
+                        Anti-aliasing
+                      </label>
+                    )}
+                  </div>
                   {bgOutline !== 'off' && (
                     <Slider label="Line thickness" min={1} max={4} step={1} value={bgOutlineWidth} onChange={setBgOutlineWidth} />
+                  )}
+                  {takesShadow(bgFill) && (
+                    <label className="check" title="A shadow of the subject (and its line) on the background">
+                      <input type="checkbox" checked={shadow.shadow} onChange={(e) => setShadowPart('shadow', e.target.checked)} />
+                      Drop shadow
+                    </label>
+                  )}
+                  {takesShadow(bgFill) && shadow.shadow && (
+                    <div className="sub">
+                      <label className="field">
+                        <span>Direction</span>
+                        <span className="select">
+                          <select value={shadow.shadowDirection} onChange={(e) => setShadowPart('shadowDirection', Number(e.target.value))}>
+                            {SHADOW_DIRECTIONS.map((d, k) => (
+                              <option key={d.label} value={k}>
+                                {d.label}
+                              </option>
+                            ))}
+                          </select>
+                        </span>
+                      </label>
+                      <Slider label="Distance" hint="How far the shadow falls, in pixels of the art" min={1} max={24} step={1} value={shadow.shadowDistance} onChange={(v) => setShadowPart('shadowDistance', v)} />
+                      <Slider label="Softness" hint="How blurred its edge is, in pixels" min={0} max={8} step={0.5} value={shadow.shadowSoftness} onChange={(v) => setShadowPart('shadowSoftness', v)} />
+                      <Slider label="Darkness" min={0.1} max={0.9} step={0.05} value={shadow.shadowStrength} format={percent} onChange={(v) => setShadowPart('shadowStrength', v)} />
+                    </div>
                   )}
                 </>
               )}
@@ -622,15 +787,42 @@ const App: React.FC = () => {
                 <Slider label="Colors" min={2} max={64} step={1} value={tune.colors} onChange={(v) => set('colors', v)} />
               )}
               {paletteId === 'custom' && (
-                <label className="hexes">
-                  <span>
+                <div className="hexes">
+                  <label htmlFor="custom-hexes">
                     Hex colors, separated by spaces, commas or lines{' '}
                     <span className={customColors.length < 2 ? 'error' : 'muted'}>
                       ({customColors.length < 2 ? 'need at least 2; using automatic until then' : `${customColors.length} colors`})
                     </span>
-                  </span>
-                  <textarea rows={3} spellCheck={false} value={customHexes} onChange={(e) => setCustomHexes(e.target.value)} />
-                </label>
+                  </label>
+                  <textarea
+                    id="custom-hexes"
+                    rows={3}
+                    spellCheck={false}
+                    value={customHexes}
+                    onChange={(e) => {
+                      setCustomHexes(e.target.value);
+                      setPaletteNote(null);
+                    }}
+                  />
+                  <div className="palette-file">
+                    <label className="button ghost small">
+                      Load palette file…
+                      <input
+                        type="file"
+                        accept={PALETTE_FILES}
+                        hidden
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          e.target.value = '';
+                          if (f) void loadPalette(f);
+                        }}
+                      />
+                    </label>
+                    <span className={paletteNote?.error ? 'error' : undefined}>
+                      {paletteNote?.text ?? 'An image with a swatch per color (like Lospec\'s PNG downloads), or a .hex, .gpl or .pal file'}
+                    </span>
+                  </div>
+                </div>
               )}
 
               <button className="link disclosure" onClick={() => setMore((m) => !m)} aria-expanded={more}>
@@ -689,12 +881,34 @@ interface SliderProps {
   onChange: (v: number) => void;
   /** How the value is shown; numbers by default */
   format?: (v: number) => string;
+  /** Told when the slider is pressed (true) and let go (false, wherever the pointer is by then) */
+  onHold?: (held: boolean) => void;
 }
 
-const Slider: React.FC<SliderProps> = ({ label, hint, min, max, step, value, onChange, format }) => (
+const Slider: React.FC<SliderProps> = ({ label, hint, min, max, step, value, onChange, format, onHold }) => (
   <label className="slider" title={hint}>
     <span>{label}</span>
-    <input type="range" min={min} max={max} step={step} value={value} onChange={(e) => onChange(Number(e.target.value))} />
+    <input
+      type="range"
+      min={min}
+      max={max}
+      step={step}
+      value={value}
+      onChange={(e) => onChange(Number(e.target.value))}
+      onPointerDown={
+        onHold &&
+        (() => {
+          onHold(true);
+          const done = () => {
+            onHold(false);
+            window.removeEventListener('pointerup', done);
+            window.removeEventListener('pointercancel', done);
+          };
+          window.addEventListener('pointerup', done);
+          window.addEventListener('pointercancel', done);
+        })
+      }
+    />
     <output>{format ? format(value) : Number.isInteger(step) ? value : value.toFixed(2)}</output>
   </label>
 );

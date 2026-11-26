@@ -65,9 +65,10 @@ export const parseHexes = (text: string) => [...new Set([...text.matchAll(/#?\b(
 /**
  * What goes behind the subject: 'keep' leaves the photo as it is (only areas already transparent in the file stay
  * transparent); 'transparent', 'color' (solid) and 'gradient' (top to bottom, smooth) replace the background;
- * 'fade' keeps it but washed out and flat, so the subject stands out
+ * 'fade' keeps it but washed out and flat, so the subject stands out; 'image' puts another picture behind it (the
+ * backdrop, see Background), converted with it, so the two come out as one scene
  */
-export type BackgroundFill = 'keep' | 'transparent' | 'color' | 'gradient' | 'fade';
+export type BackgroundFill = 'keep' | 'transparent' | 'color' | 'gradient' | 'fade' | 'image';
 
 /**
  * Which of the photo's pixels are background, on a small copy covering the whole photo (see background.ts):
@@ -92,7 +93,32 @@ export interface Background {
   outline: SubjectOutline;
   /** How many pixels thick */
   outlineWidth: number;
+  /**
+   * Anti-aliasing where the subject (or the line around it) meets hidden background: each pixel along that edge is
+   * shown by how much of it the subject (or line) covers, partly see-through or blended into the background's color,
+   * so curves don't come out as stair steps. The subject's edge pixels take its own colors, not the photo's blend of
+   * subject and old background.
+   */
+  antiAlias: boolean;
+  /**
+   * A drop shadow of the subject (with its line) on a background that replaces the photo's: SHADOW_DIRECTIONS'
+   * index, how far (pixels of the art), how soft (blur, pixels) and how dark (0–1) it is. See shadow.ts.
+   */
+  shadow: boolean;
+  shadowDirection: number;
+  shadowDistance: number;
+  shadowSoftness: number;
+  shadowStrength: number;
   mask: BackgroundMask | null;
+  /**
+   * 'image': which backdrop picture (it goes to the converter separately, once; 0 = none yet, shown as transparent).
+   * It fills the art's shape, cut to fit: zoomed in `backdropZoom` times (1 = all of one side shows), centered at
+   * `backdropX`, `backdropY` (0–1 across and down the picture; kept inside it).
+   */
+  backdropId: number;
+  backdropZoom: number;
+  backdropX: number;
+  backdropY: number;
 }
 
 export interface Settings {
@@ -127,6 +153,11 @@ export interface Settings {
   clouds: number;
   /** Bright only: how much detail is smoothed away (vpet uses 3) */
   smoothing: number;
+  /**
+   * While the backdrop's placement is being dragged: a quick version of it (without the bright look's smoothing and
+   * blur, its colors worked out at the art's size), redone properly when it's let go
+   */
+  draft?: boolean;
   background: Background;
   /** Clean up single stray pixels after the palette (skipped while dithering, which it would undo) */
   despeckle: boolean;

@@ -1,0 +1,12 @@
+# Cloudflare Pages: headers for every response (https://developers.cloudflare.com/pages/configuration/headers/)
+
+# The page may only load from and talk to this site, so no photo can be sent anywhere, whatever the code did
+/*
+  Content-Security-Policy: default-src 'self'; script-src 'self'; worker-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' blob: data:; font-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: strict-origin-when-cross-origin
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), interest-cohort=()
+
+# Built files have their content's hash in the name, so they never change
+/assets/*
+  Cache-Control: public, max-age=31536000, immutable

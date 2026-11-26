@@ -67,6 +67,15 @@ export const DEFAULT_BACKGROUND = {
   color2: 0xf4e2b8,
   outline: 'off' as SubjectOutline,
   outlineWidth: 1,
+  antiAlias: false,
+  shadow: false,
+  shadowDirection: 1,
+  shadowDistance: 6,
+  shadowSoftness: 2,
+  shadowStrength: 0.5,
+  backdropZoom: 1,
+  backdropX: 0.5,
+  backdropY: 0.5,
   tolerance: 15,
 };
 export type BackgroundChoice = typeof DEFAULT_BACKGROUND;

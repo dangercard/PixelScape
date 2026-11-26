@@ -223,8 +223,6 @@ h2 {
 
 .crop-photo {
   position: relative;
-  overflow: hidden;
-  border-radius: 8px;
   line-height: 0;
   user-select: none;
   touch-action: none;
@@ -239,12 +237,27 @@ h2 {
   display: block;
   width: 100%;
   height: 100%;
+  border-radius: 8px;
+}
+
+/* The dimming outside the crop, clipped to the photo's rounded corners; the crop's border is drawn above it, unclipped,
+   so it shows whole when it reaches the photo's edges */
+.crop-dim {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  border-radius: 8px;
+  pointer-events: none;
+}
+
+.crop-dim > div {
+  position: absolute;
+  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.55);
 }
 
 .crop-rect {
   position: absolute;
   border: 2px solid var(--accent);
-  box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.55);
   cursor: grab;
   touch-action: none;
 }
@@ -525,6 +538,14 @@ h2 {
   resize: vertical;
 }
 
+.palette-file {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-top: 4px;
+}
+
 /* The More settings toggle */
 .link.disclosure {
   display: inline-flex;
@@ -565,6 +586,7 @@ h2 {
 .crop-tint {
   position: absolute;
   inset: 0;
+  border-radius: 8px;
   width: 100%;
   height: 100%;
   pointer-events: none;
@@ -802,6 +824,21 @@ h2 {
   }
 }
 
-.field.spaced {
+/* Fields side by side, lined up along their bottom edge (a checkbox beside a dropdown sits level with the dropdown) */
+.field-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 10px 16px;
   margin-top: 12px;
+}
+
+.field-row .field {
+  flex: 1 1 180px;
+}
+
+.field-row .check {
+  margin-top: 0;
+  min-height: 40px;
+  white-space: nowrap;
 }
