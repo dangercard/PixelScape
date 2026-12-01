@@ -1,4 +1,4 @@
-# Cloudflare Pages: headers for every response (https://developers.cloudflare.com/pages/configuration/headers/)
+# Cloudflare: headers for every response (https://developers.cloudflare.com/workers/static-assets/headers/)
 
 # The page may only load from and talk to this site, so no photo can be sent anywhere, whatever the code did
 /*

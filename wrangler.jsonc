@@ -1,0 +1,11 @@
+// Cloudflare: the site is a Worker that only serves the static build (no code runs on the server)
+{
+  // Must match the Worker's name in the Cloudflare dashboard
+  "name": "pixelscape",
+  "compatibility_date": "2026-10-01",
+  "assets": {
+    // What `npm run build` makes; public/_headers ends up in it and sets the response headers
+    "directory": "./dist",
+    "not_found_handling": "404-page"
+  }
+}

@@ -78,11 +78,13 @@ npm run dev
 npm run build
 ```
 
-Hosting: Cloudflare Pages, as the static build. `public/_headers` sets the response headers there: a content
-security policy that lets the page load from and talk to its own site only (so no photo can leave it), and long
-caching for `assets/` (their names change with their contents). To publish:
+Hosting: Cloudflare, as a Worker that only serves the static build (`wrangler.jsonc`: the `pixelscape` Worker, its
+files from `dist/`). `public/_headers` sets the response headers there: a content security policy that lets the page
+load from and talk to its own site only (so no photo can leave it), and long caching for `assets/` (their names change
+with their contents). Pushing to `main` on GitHub builds and publishes it (the Worker is connected to the repo:
+build command `npm run build`, deploy command `npx wrangler deploy`). To publish from here instead:
 
 ```sh
 npx wrangler@4 login   # once, opens the browser to sign in to Cloudflare
-npm run deploy         # builds and uploads to the pixelscape project
+npm run deploy         # builds and uploads to the pixelscape Worker
 ```
