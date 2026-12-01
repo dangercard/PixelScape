@@ -76,7 +76,7 @@ export const DEFAULT_BACKGROUND = {
   backdropZoom: 1,
   backdropX: 0.5,
   backdropY: 0.5,
-  tolerance: 15,
+  tolerance: 12,
 };
 export type BackgroundChoice = typeof DEFAULT_BACKGROUND;
 

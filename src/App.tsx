@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { type Analysis, analyse, backgroundMask, pickPreview, type Seed } from './background';
+import { type Analysis, analyse, backgroundMask, pickPreview, prepareForPicking, type Seed } from './background';
 import CropView from './components/CropView';
 import { type Crop, cropRect } from './crop';
 import Preview from './components/Preview';
@@ -228,6 +228,15 @@ const App: React.FC = () => {
   );
   // Picked spots only count when the background is being changed; areas transparent in the file always do
   const usePicks = bgFill !== 'keep';
+  // Background is about to be picked: work out what picking needs while the page is idle, not on the first hover
+  useEffect(() => {
+    if (!photo || !usePicks || photo.analysis.lab) return;
+    const an = photo.analysis;
+    const idle = window.requestIdleCallback ?? ((fn: () => void) => window.setTimeout(fn, 200));
+    const cancel = window.cancelIdleCallback ?? window.clearTimeout;
+    const id = idle(() => prepareForPicking(an));
+    return () => cancel(id);
+  }, [photo, usePicks]);
   const bgMask = useMemo(
     () => (photo ? backgroundMask(photo.analysis, usePicks ? seeds : [], tolerance) : null),
     [photo, seeds, tolerance, usePicks],
@@ -238,9 +247,10 @@ const App: React.FC = () => {
     return (x: number, y: number) => {
       const m = bgMask;
       if (m && m.data[Math.min(m.h - 1, Math.floor(y * m.h)) * m.w + Math.min(m.w - 1, Math.floor(x * m.w))]) return null;
-      return pickPreview(photo.analysis, { x, y }, tolerance);
+      // Worked out as the pick will be, with everything picked so far (see pickPreview)
+      return pickPreview(photo.analysis, seeds, { x, y }, tolerance, m);
     };
-  }, [photo, usePicks, picking, tolerance, bgMask]);
+  }, [photo, usePicks, picking, tolerance, bgMask, seeds]);
   const background = useMemo(
     () => ({ fill: bgFill, color: bgColor, color2: bgColor2, outline: bgOutline, outlineWidth: bgOutlineWidth, antiAlias, ...shadow, ...placement, mask: bgMask, backdropId: backdrop?.id ?? 0 }),
     [bgFill, bgColor, bgColor2, bgOutline, bgOutlineWidth, antiAlias, shadow, placement, bgMask, backdrop],
@@ -337,7 +347,7 @@ const App: React.FC = () => {
       onDrop={onDrop}
     >
       <header className={`top${photo ? ' compact' : ''}`}>
-        <h1>Pixel Scenes</h1>
+        <h1>Pixelscape</h1>
         {photo && <span className="top-note muted">No uploads, no account, no BS.</span>}
       </header>
 

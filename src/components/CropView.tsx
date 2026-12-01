@@ -183,7 +183,13 @@ const CropView: React.FC<CropViewProps> = ({ url, photoW, photoH, aspect, crop, 
             if (!picking || !pressed.current || !onPick) return;
             pressed.current = false;
             const { x, y } = spot(e);
-            if (x >= 0 && x <= 1 && y >= 0 && y <= 1) onPick(x, y);
+            if (x < 0 || x > 1 || y < 0 || y > 1) return;
+            // Inside the area shown, the pick is the one shown: from the spot it was worked out for (the preview
+            // isn't redone while the pointer stays inside it, and another spot's color can pick a different area)
+            const s = shown.current;
+            const inside = s && s.m.data[Math.min(s.m.h - 1, Math.floor(y * s.m.h)) * s.m.w + Math.min(s.m.w - 1, Math.floor(x * s.m.w))];
+            if (s && inside) onPick(s.x, s.y);
+            else onPick(x, y);
           }}
           onPointerCancel={() => {
             pressed.current = false;

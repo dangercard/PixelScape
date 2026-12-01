@@ -45,37 +45,67 @@ export function analyse(bitmap: ImageBitmap): Analysis {
   return { w, h, px, hasAlpha };
 }
 
+/**
+ * Works out the colors picking needs ahead of time (see labOf), so the first hover or click doesn't wait for them:
+ * for when picking is about to start
+ */
+export const prepareForPicking = (an: Analysis) => void labOf(an);
+
 function labOf(an: Analysis): { lab: Float32Array; smooth: Float32Array } {
   if (an.lab && an.smooth) return { lab: an.lab, smooth: an.smooth };
-  const { w, h } = an;
+  const { w, h, px } = an;
   const n = w * h;
   const raw = new Float32Array(n * 3);
+  // Each color worked out once: a photo has far fewer colors than pixels (a 3-megapixel one, about 250,000)
+  const known = new Map<number, number>();
+  const colors: number[] = [];
   for (let p = 0; p < n; p++) {
-    const [L, a, b] = rgbToLab(an.px[p * 4], an.px[p * 4 + 1], an.px[p * 4 + 2]);
-    raw[p * 3] = L;
-    raw[p * 3 + 1] = a;
-    raw[p * 3 + 2] = b;
+    const o = p * 4;
+    const key = (px[o] << 16) | (px[o + 1] << 8) | px[o + 2];
+    let k = known.get(key);
+    if (k === undefined) {
+      k = colors.length;
+      colors.push(...rgbToLab(px[o], px[o + 1], px[o + 2]));
+      known.set(key, k);
+    }
+    raw[p * 3] = colors[k];
+    raw[p * 3 + 1] = colors[k + 1];
+    raw[p * 3 + 2] = colors[k + 2];
   }
-  // A 3 × 3 average, across then down
+  // A 3 × 3 average, across then down: each value with the one either side of it, where there is one
   const across = new Float32Array(n * 3);
   const smooth = new Float32Array(n * 3);
-  for (const [from, to, step, size] of [[raw, across, 3, w], [across, smooth, w * 3, h]] as const)
-    for (let p = 0; p < n; p++) {
-      const at = step === 3 ? p % w : Math.floor(p / w);
-      for (let k = 0; k < 3; k++) {
-        const i = p * 3 + k;
-        let sum = from[i];
+  for (let y = 0; y < h; y++)
+    for (let x = 0; x < w; x++) {
+      const i = (y * w + x) * 3;
+      for (let k = i; k < i + 3; k++) {
+        let sum = raw[k];
         let count = 1;
-        if (at > 0) {
-          sum += from[i - step];
+        if (x > 0) {
+          sum += raw[k - 3];
           count++;
         }
-        if (at < size - 1) {
-          sum += from[i + step];
+        if (x < w - 1) {
+          sum += raw[k + 3];
           count++;
         }
-        to[i] = sum / count;
+        across[k] = sum / count;
       }
+    }
+  const row = w * 3;
+  for (let y = 0; y < h; y++)
+    for (let i = y * row; i < (y + 1) * row; i++) {
+      let sum = across[i];
+      let count = 1;
+      if (y > 0) {
+        sum += across[i - row];
+        count++;
+      }
+      if (y < h - 1) {
+        sum += across[i + row];
+        count++;
+      }
+      smooth[i] = sum / count;
     }
   an.lab = raw;
   an.smooth = smooth;
@@ -114,11 +144,23 @@ function fillSpecks(mask: Uint8Array, w: number, h: number, minArea: number) {
 
 /**
  * The furthest (Lab) a pick may drift from the clicked color by following a gradual change. Three tolerances is
- * what low tolerances need (a wall's shading, wood grain), but at higher ones it reaches the subject: at the default
- * 15, a pick of a pale sheet followed an out-of-focus edge into the skin beside it (about 30 away). 22 still takes a
- * whole sky from one click.
+ * what low tolerances need (a wall's shading, wood grain), but at higher ones it reaches the subject: at 15 (the
+ * default then), a pick of a pale sheet followed an out-of-focus edge into the skin beside it (about 30 away). 22
+ * still takes a whole sky from one click.
  */
 const MAX_DRIFT = 22;
+
+/**
+ * Edges stop a pick. Tolerance alone compares a pixel only to the clicked color, so at 15 a pick on a grey wall walked
+ * on into a grey sweater's lighter parts, and on a table into a robot's grey joints. So a pixel that's only roughly
+ * the clicked color (more than SURE_COLOR from it, Lab) is only picked from a neighbor that looks almost the same
+ * (within EDGE_STEP, smoothed): a wall's texture and a photo's noise change by less than that from one pixel to the
+ * next, an edge between things by more. A pixel nearly the clicked color is picked whatever is beside it, so wall
+ * between strands of hair still is. On the examples, a click at 15 took 70–85% less of the subject, and 1–2% less of
+ * the background; picks at tolerances up to SURE_COLOR are as before.
+ */
+const EDGE_STEP = 1.5;
+const SURE_COLOR = 8;
 
 /**
  * One seed's pick, marked 1 in `mask`: every pixel joined to it through pixels within `tolerance` of its color (Lab
@@ -184,9 +226,17 @@ function flood(an: Analysis, seed: Seed, tolerance: number, mask: Uint8Array, qu
   if (mask[start] || !near(start)) return false;
   let head = 0;
   let tail = 0;
+  // Past SURE_COLOR, only across no edge (see EDGE_STEP)
+  const edge2 = EDGE_STEP * EDGE_STEP;
+  const sure2 = Math.min(tolerance, SURE_COLOR) ** 2;
+  const smoothStep = (q: number, from: number) =>
+    (smooth[q * 3] - smooth[from * 3]) ** 2 + (smooth[q * 3 + 1] - smooth[from * 3 + 1]) ** 2 + (smooth[q * 3 + 2] - smooth[from * 3 + 2]) ** 2;
+  const sure = (q: number) =>
+    (lab[q * 3] - L) ** 2 + (lab[q * 3 + 1] - A) ** 2 + (lab[q * 3 + 2] - B) ** 2 <= sure2 ||
+    (smooth[q * 3] - L) ** 2 + (smooth[q * 3 + 1] - A) ** 2 + (smooth[q * 3 + 2] - B) ** 2 <= sure2;
   const visit = (q: number, from: number) => {
     if (mask[q]) return;
-    const how = near(q) ? 2 : follows(q, from);
+    const how = near(q) && (sure(q) || smoothStep(q, from) <= edge2) ? 2 : follows(q, from);
     if (!how) return;
     mask[q] = 1;
     if (how === 2) queue[tail++] = q;
@@ -295,45 +345,64 @@ function snapEdges(an: Analysis, mask: Uint8Array) {
 let lastId = 0;
 
 /**
+ * The first part of a mask: 2 where the file is transparent, 1 where a seed's pick reaches (see flood), each seed in
+ * turn. Whether any seed picked anything.
+ */
+function floods(an: Analysis, seeds: Seed[], tolerance: number, queue: Int32Array) {
+  const { w, h, px } = an;
+  const n = w * h;
+  const mask = new Uint8Array(n);
+  if (an.hasAlpha)
+    for (let p = 0; p < n; p++) if (px[p * 4 + 3] < 128) mask[p] = 2;
+  let picked = false;
+  for (const seed of seeds) picked = flood(an, seed, tolerance, mask, queue) || picked;
+  return { mask, picked };
+}
+
+/** The rest, on everything picked together: the edge snapped to the subject's (see snapEdges) and specks filled in */
+function finish(an: Analysis, mask: Uint8Array, picked: boolean) {
+  if (!picked) return;
+  snapEdges(an, mask);
+  fillSpecks(mask, an.w, an.h, Math.max(16, Math.round(an.w * an.h * 0.0005)));
+}
+
+/**
  * The mask: 2 where the file is transparent, 1 where a seed's pick reaches (see flood), its edge snapped to the
  * subject's (see snapEdges) and specks it left filled in; 0 elsewhere. Null if nothing is background.
  */
 export function backgroundMask(an: Analysis, seeds: Seed[], tolerance: number): BackgroundMask | null {
-  const { w, h, px } = an;
-  const n = w * h;
-  const mask = new Uint8Array(n);
-  let any = false;
-  if (an.hasAlpha)
-    for (let p = 0; p < n; p++)
-      if (px[p * 4 + 3] < 128) {
-        mask[p] = 2;
-        any = true;
-      }
-  if (seeds.length) {
-    const queue = new Int32Array(n);
-    let picked = false;
-    for (const seed of seeds) picked = flood(an, seed, tolerance, mask, queue) || picked;
-    if (picked) {
-      snapEdges(an, mask);
-      fillSpecks(mask, w, h, Math.max(16, Math.round(n * 0.0005)));
-      any = true;
-    }
-  }
-  return any ? { id: ++lastId, w, h, data: mask } : null;
+  const queue = new Int32Array(an.w * an.h);
+  const { mask, picked } = floods(an, seeds, tolerance, queue);
+  finish(an, mask, picked);
+  return mask.some((v) => v) ? { id: ++lastId, w: an.w, h: an.h, data: mask } : null;
 }
 
-/** Working space for pickPreview, kept between calls (it runs as the pointer moves) */
-let previewSpace: { an: Analysis; mask: Uint8Array; queue: Int32Array } | null = null;
+/**
+ * The picks so far, before finish, for pickPreview: kept while the pointer moves (only a new pick, tolerance or
+ * photo changes them), so a preview floods just the one new seed
+ */
+let previewBase: { an: Analysis; key: string; mask: Uint8Array; queue: Int32Array } | null = null;
 
 /**
- * What clicking at `seed` would pick on its own (its edge snapped too), for showing before the click: a mask the
- * size of the analysis copy, 1 where it would pick. Reuses its memory between calls, so read it before the next one.
+ * What clicking at `seed` would add to the background, for showing before the click: worked out exactly as the mask
+ * will be once it's picked (backgroundMask with it added to `seeds`: its edge snapped and specks filled together with
+ * the picks so far), less what `current` (the mask now) has. A mask the size of the analysis copy, 1 where it would
+ * pick; null if it would pick nothing.
  */
-export function pickPreview(an: Analysis, seed: Seed, tolerance: number): { w: number; h: number; data: Uint8Array } | null {
-  if (previewSpace?.an !== an) previewSpace = { an, mask: new Uint8Array(an.w * an.h), queue: new Int32Array(an.w * an.h) };
-  const { mask, queue } = previewSpace;
-  mask.fill(0);
-  if (!flood(an, seed, tolerance, mask, queue)) return null;
-  snapEdges(an, mask);
-  return { w: an.w, h: an.h, data: mask };
+export function pickPreview(an: Analysis, seeds: Seed[], seed: Seed, tolerance: number, current: BackgroundMask | null): { w: number; h: number; data: Uint8Array } | null {
+  const key = JSON.stringify([seeds, tolerance]);
+  if (previewBase?.an !== an || previewBase.key !== key) {
+    const queue = new Int32Array(an.w * an.h);
+    previewBase = { an, key, mask: floods(an, seeds, tolerance, queue).mask, queue };
+  }
+  const mask = previewBase.mask.slice();
+  if (!flood(an, seed, tolerance, mask, previewBase.queue)) return null;
+  finish(an, mask, true);
+  let any = false;
+  for (let p = 0; p < mask.length; p++) {
+    const add = mask[p] === 1 && !current?.data[p];
+    mask[p] = add ? 1 : 0;
+    any ||= add;
+  }
+  return any ? { w: an.w, h: an.h, data: mask } : null;
 }

@@ -1,4 +1,4 @@
-# Pixel Scenes
+# Pixelscape
 
 Turns a photo into a pixel-art scene, entirely in the browser (nothing is uploaded). Pick a size (the photo's own
 shape by default, presets, or custom up to 640 px a side), move and zoom the crop, choose a look and a palette
@@ -84,5 +84,5 @@ caching for `assets/` (their names change with their contents). To publish:
 
 ```sh
 npx wrangler@4 login   # once, opens the browser to sign in to Cloudflare
-npm run deploy         # builds and uploads to the pixel-scenes project
+npm run deploy         # builds and uploads to the pixelscape project
 ```
