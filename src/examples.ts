@@ -40,7 +40,7 @@ export const EXAMPLES: Example[] = [
   {
     id: 'profile',
     title: 'Profile pictures',
-    blurb: 'Make a fun artistic profile image or swap a busy background for a plain color.',
+    blurb: 'Make a fun artistic profile image or swap a busy background for transparency, a plain color, a gradient, or another image.',
     before: 'profile-before.jpg',
     after: 'profile-after.png',
     alt: 'a head-and-shoulders portrait in front of a plain wall',
